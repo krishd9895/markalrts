@@ -1,24 +1,4 @@
-# --- LAUNCH MODE CONFIGURATION ---
-LAUNCH_MODE = "PYTHON"
-TARGET = "main.py"
-CUSTOM_RAW_COMMAND = ""
-
-# --- INFRASTRUCTURE & DISTRIBUTED LOCK PROPERTIES ---
-SERVICE_ID = "Markalrts_Bot"
-DATABASE_NAME = "Failover"
-COLLECTION_NAME = "Services"
-
-# --- CLUSTER TIMING GUARDRAILS ---
-HEARTBEAT_INTERVAL = 15
-HEARTBEAT_TIMEOUT = 60
-CHECK_INTERVAL = 5
-LOCAL_RETRY_LIMIT = 3
-STARTUP_GRACE_PERIOD = 5
-MAX_NETWORK_GRACE_S = 30
-MAX_LEADER_HISTORY = 20
-
-# --- WATCHDOG VERSION ---
-WATCHDOG_VERSION = "1.1.0"
+#!/usr/bin/env python3
 
 # --- STANDARD IMPORTS ---
 import os
@@ -33,36 +13,125 @@ import signal
 import hashlib
 import platform
 import logging
+import threading
 import subprocess
 from datetime import datetime, timezone
-from dotenv import load_dotenv
+
 import pymongo
 from pymongo.errors import PyMongoError, ConnectionFailure, DuplicateKeyError
-from webserver import keep_alive
+
+# python-dotenv is optional; the watcher works fine with plain env vars.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 
 # ---------------------------------------------------------------------------
-# 1. AUTOMATED HOST PC IDENTIFICATION & ENVIRONMENT RESOLUTION
+# 0. ENVIRONMENT-DRIVEN CONFIGURATION
 # ---------------------------------------------------------------------------
-load_dotenv()
+def _env_str(name, default=None):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    value = value.strip()
+    return value if value else default
+
+
+def _env_int(name, default):
+    try:
+        return int(_env_str(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name, default):
+    try:
+        return float(_env_str(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_bool(name, default):
+    value = _env_str(name)
+    if value is None:
+        return default
+    return value.lower() in ("1", "true", "yes", "on")
+
+
+def _parse_ping_targets(raw):
+    targets = []
+    for entry in (raw or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        host, _, port = entry.rpartition(":")
+        if not host or not port.isdigit():
+            continue
+        targets.append((host, int(port)))
+    return tuple(targets)
+
+
+# --- REQUIRED ---
+SERVICE_ID = _env_str("SERVICE_ID","Markalrts_Bot")
+MONGO_URI = _env_str("MONGO_URI")
+
+# --- STORAGE ---
+DATABASE_NAME = _env_str("MONGO_DATABASE", "Failover")
+COLLECTION_NAME = _env_str("MONGO_COLLECTION", "Services")
+
+# --- LAUNCH VECTOR ---
+LAUNCH_MODE = _env_str("LAUNCH_MODE", "PYTHON")
+TARGET = _env_str("TARGET", "")
+TARGET_ARGS = _env_str("TARGET_ARGS", "")
+CUSTOM_RAW_COMMAND = _env_str("CUSTOM_RAW_COMMAND", "")
+
+# --- CLUSTER TIMING GUARDRAILS ---
+HEARTBEAT_INTERVAL = _env_int("HEARTBEAT_INTERVAL", 15)
+HEARTBEAT_TIMEOUT = _env_int("HEARTBEAT_TIMEOUT", 60)
+CHECK_INTERVAL = _env_int("CHECK_INTERVAL", 5)
+LOCAL_RETRY_LIMIT = _env_int("LOCAL_RETRY_LIMIT", 3)
+STARTUP_GRACE_PERIOD = _env_int("STARTUP_GRACE_PERIOD", 5)
+MAX_NETWORK_GRACE_S = _env_int("MAX_NETWORK_GRACE_S", 30)
+MAX_LEADER_HISTORY = _env_int("MAX_LEADER_HISTORY", 20)
+
+# --- OPTIONAL LATENCY TELEMETRY ---
+ENABLE_PING_TELEMETRY = _env_bool("ENABLE_PING_TELEMETRY", True)
+PING_TIMEOUT_SEC = _env_float("PING_TIMEOUT_SEC", 1.0)
+PING_TARGETS = _parse_ping_targets(
+    _env_str("PING_TARGETS", "1.1.1.1:443,8.8.8.8:443,1.1.1.1:53")
+) or (("1.1.1.1", 443), ("8.8.8.8", 443), ("1.1.1.1", 53))
+
+# --- MISC ---
+WATCHDOG_VERSION = "2.0.0"
+LOG_LEVEL = _env_str("LOG_LEVEL", "INFO").upper()
+LOG_TIMEZONE = _env_str("LOG_TIMEZONE", "UTC")
 
 MONGO_URI = os.getenv("MONGO_URI")
 IS_WINDOWS = platform.system() == "Windows"
 
-if not SERVICE_ID.strip() or not MONGO_URI or not MONGO_URI.strip():
-    print("CRITICAL CONFIGURATION ERROR: Missing core environment variables or SERVICE_ID!", file=sys.stderr)
+if not SERVICE_ID or not MONGO_URI:
+    print(
+        "CRITICAL CONFIGURATION ERROR: SERVICE_ID and MONGO_URI are required!",
+        file=sys.stderr,
+    )
     sys.exit(1)
 
+
+# ---------------------------------------------------------------------------
+# 1. HOST IDENTIFICATION & NODE IDENTITY
+# ---------------------------------------------------------------------------
 def resolve_host_pc_name():
     """
-    Auto-identifies the physical machine name across Docker, WSL2, and bare-metal environments.
-    Checks custom environment variables first, then host mount files, and finally fallback sockets.
+    Identifies the physical machine name across Docker, WSL2 and bare-metal.
+    Checks custom env vars first, then host mount files, then fallbacks.
     """
-    # 1. Custom explicit name from .env (e.g. HOST_PC_NAME="Workstation-PC")
-    explicit_name = os.getenv("HOST_PC_NAME") or os.getenv("PC_NAME")
-    if explicit_name and explicit_name.strip():
-        return explicit_name.strip()
+    explicit_name = _env_str("HOST_PC_NAME") or _env_str("PC_NAME")
+    if explicit_name:
+        return explicit_name
 
-    # 2. Check if mounted host hostname file exists (useful in Docker/WSL volume mounts)
     for host_file in ["/etc/host_hostname", "/etc/hostname_host"]:
         if os.path.exists(host_file):
             try:
@@ -73,158 +142,16 @@ def resolve_host_pc_name():
             except Exception:
                 pass
 
-    # 3. Check for WSL2 or system environment variables passed into containers
-    wsl_host = os.getenv("WSL_HOST_NAME") or os.getenv("COMPUTERNAME")
-    if wsl_host and wsl_host.strip():
-        return wsl_host.strip()
+    wsl_host = _env_str("WSL_HOST_NAME") or _env_str("COMPUTERNAME")
+    if wsl_host:
+        return wsl_host
 
-    # 4. Standard system socket hostname fallback (returns container ID or host name)
     return socket.gethostname()
+
 
 HOSTNAME = resolve_host_pc_name()
 OS_INFO = f"{platform.system()} {platform.release()}"
 PYTHON_VERSION = platform.python_version()
-
-# ---------------------------------------------------------------------------
-# LEADER NODE IDENTITY - PUBLIC/EXTERNAL IP RESOLUTION
-#
-# IMPORTANT SAFETY NOTE:  node_ip is ONLY used for human-facing diagnostic
-# text (logs, /stats output).  The actual leader-election uniqueness key
-# is the UUID node_id (NODE_ID).  We MUST never use an IP as a uniqueness
-# signal because:
-#   * 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 are RFC-1918 private LAN
-#     ranges and are NOT unique across physical hosts.
-#   * Docker/WSL default bridge always assigns 10.x.x.x to every container
-#     on every host — a different node still gets a 10.x address.
-#   * Two different real machines behind two different NAT gateways can
-#     both have the same private LAN IP (e.g. both 192.168.1.100) but
-#     expose two different public IPs to Telegram.
-#
-# The consequence of confusing "private IP" with "unique node identity" is
-# AuthKeyDuplicatedError — the exact bug the user is currently hitting.
-# Therefore this function tries HARD to return the TRUE public/external IP
-# that Telegram's backend actually sees, and the fallback (private LAN IP)
-# is explicitly tagged as non-unique so downstream displays can warn.
-# ---------------------------------------------------------------------------
-_PRIVATE_IP_PREFIXES = (
-    "10.",
-    "192.168.",
-    "172.16.", "172.17.", "172.18.", "172.19.", "172.20.",
-    "172.21.", "172.22.", "172.23.", "172.24.", "172.25.",
-    "172.26.", "172.27.", "172.28.", "172.29.", "172.30.", "172.31.",
-    "127.",
-    "169.254.",  # link-local / APIPA (docker when no network)
-    "::1",       # IPv6 loopback
-    "fe80:",     # IPv6 link-local
-)
-_EXTERNAL_IP_SERVICES = (
-    # Simple, well-known, rate-limit-friendly "what's my IP" plaintext HTTP APIs.
-    # Each is tried in order; the first 200 response with a valid-looking IP wins.
-    ("https://api.ipify.org",               3.0),
-    ("https://ifconfig.me/ip",              3.0),
-    ("https://icanhazip.com",               3.0),
-    ("https://checkip.amazonaws.com",       3.0),
-)
-
-
-def _is_private_or_link_local_ip(ip: str) -> bool:
-    """Return True if the IP is in any RFC-1918 private / loopback / link-local range."""
-    if not ip:
-        return True
-    ip = ip.strip()
-    return any(ip.startswith(pfx) for pfx in _PRIVATE_IP_PREFIXES)
-
-
-def resolve_node_ip() -> str:
-    """
-    Return the TRUE public/external IP address that external services
-    (Telegram, MongoDB Atlas) will actually see this node as.
-
-    Resolution order (each step only runs if the prior step produced a
-    non-unique / private IP or failed):
-
-      1. NODE_IP .env override — trusted, returned as-is.
-      2. UDP outbound-interface trick (LAN side, often 10.x / 192.168.x) —
-         useful as a last-resort diagnostic but NOT unique.
-      3. Hostname resolution (usually 127.x / Docker bridge / 10.x).
-      4. External HTTP service probe — the ONLY method that returns a
-         genuinely unique public IP; run ONLY if (2) and (3) both gave us
-         a private/non-unique address.
-
-    Return value is *never* empty; worst case it is the best-effort private
-    LAN IP which downstream code MUST label "non-unique private LAN" in any
-    user-facing diagnostic text.
-    """
-
-    # 1. Explicit operator override via .env — always trusted as-is.
-    explicit_ip = os.getenv("NODE_IP", "").strip()
-    if explicit_ip:
-        return explicit_ip
-
-    # 2. UDP trick: open a socket toward a public address without sending
-    #    any real packet — the kernel returns the bound outbound interface.
-    best_effort_lan_ip = ""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.settimeout(2)
-            s.connect(("8.8.8.8", 80))
-            best_effort_lan_ip = s.getsockname()[0]
-    except Exception:
-        pass
-
-    # 3. Hostname resolution fallback (can also give 127.0.0.1 or private LAN).
-    if not best_effort_lan_ip:
-        try:
-            best_effort_lan_ip = socket.gethostbyname(socket.gethostname())
-        except Exception:
-            best_effort_lan_ip = "127.0.0.1"
-
-    # If (2)/(3) already returned a genuine public IP (rare but possible
-    # on bare-metal machines with a directly-routed interface), return it.
-    if not _is_private_or_link_local_ip(best_effort_lan_ip):
-        return best_effort_lan_ip
-
-    # 4. All local methods gave us a non-unique private LAN IP. Try hard
-    #    to find the real public-facing IP via HTTP so operators reading
-    #    logs and /stats can actually tell two different physical hosts
-    #    apart when both have "10.0.1.2" as their container LAN side.
-    import urllib.request as _urlreq
-    import re as _re
-    _ipv4_re = _re.compile(r"^\s*(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\s*$")
-
-    for url, timeout_s in _EXTERNAL_IP_SERVICES:
-        try:
-            req = _urlreq.Request(url, headers={"User-Agent": "markalrts-failover-watchdog/1.0"})
-            with _urlreq.urlopen(req, timeout=timeout_s) as resp:
-                if resp.status != 200:
-                    continue
-                body = resp.read(256).decode("ascii", errors="ignore")
-                m = _ipv4_re.match(body)
-                if not m:
-                    continue
-                pub_ip = m.group(1)
-                octets = pub_ip.split(".")
-                if not all(0 <= int(o) <= 255 for o in octets):
-                    continue
-                if _is_private_or_link_local_ip(pub_ip):
-                    # Extremely unlikely for an external service to return
-                    # a private IP, but guard anyway.
-                    continue
-                return pub_ip
-        except Exception:
-            # External probe failed (offline host, no internet, blocked egress,
-            # etc). Try the next service; if none work, fall back to the LAN IP.
-            continue
-
-    # Could not determine a real public IP — best we can do is the LAN-side
-    # address.  /stats MUST label this as non-unique private LAN.
-    return best_effort_lan_ip
-
-
-NODE_IP = resolve_node_ip()
-IS_NODE_IP_PRIVATE_LAN = _is_private_or_link_local_ip(NODE_IP)
-
-
 PROJECT_PATH = os.path.dirname(os.path.abspath(__file__))
 
 SYSTEM_HOME = os.path.expanduser("~")
@@ -242,32 +169,71 @@ else:
         with open(MACHINE_ID_FILE, "w", encoding="utf-8") as f:
             f.write(PERSISTENT_MACHINE_UUID)
     except Exception as e:
-        print(f"WARNING: Unable to write machine identity token locally: {e}", file=sys.stderr)
+        print(f"WARNING: Unable to persist machine identity token: {e}", file=sys.stderr)
 
 NODE_ID = f"{PERSISTENT_MACHINE_UUID}:{PROJECT_PATH}"
-
-PATH_HASH = hashlib.sha1(PROJECT_PATH.encode('utf-8')).hexdigest()[:8]
+PATH_HASH = hashlib.sha1(PROJECT_PATH.encode("utf-8")).hexdigest()[:8]
 NODE_ALIAS = f"{HOSTNAME}:{PATH_HASH}"
 
-# --- RESILIENT LOGGING ROUTER WITH FALLBACK INJECTION ---
+
+# ---------------------------------------------------------------------------
+# 2. LOGGING (configurable timezone, node alias injected into every record)
+# ---------------------------------------------------------------------------
+def _build_time_converter(tz_name):
+    """Return a logging.converter that renders timestamps in the given zone."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = None
+        if tz is not None:
+            def _converter(secs):
+                return datetime.fromtimestamp(secs, tz).timetuple()
+            return _converter
+    except ImportError:
+        pass
+    # Fallback: system local time.
+    return time.localtime
+
+
 old_log_record_factory = logging.getLogRecordFactory()
+
 
 def custom_log_record_factory(*args, **kwargs):
     record = old_log_record_factory(*args, **kwargs)
     record.node_alias = NODE_ALIAS
     return record
 
+
 logging.setLogRecordFactory(custom_log_record_factory)
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=getattr(logging, LOG_LEVEL, logging.INFO),
     format="%(asctime)s [%(levelname)s] [Node: %(node_alias)s] %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)]
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
+_time_converter = _build_time_converter(LOG_TIMEZONE)
+for _h in logging.getLogger().handlers:
+    if _h.formatter:
+        _h.formatter.converter = _time_converter
 
 logger = logging.getLogger("failover_watchdog")
 
-# --- UNIFIED RESOLVED VECTOR INTERPRETATION ---
+
+def format_utc(dt):
+    """Format an aware datetime as a stable UTC string for logs/telemetry."""
+    if dt is None:
+        return "unknown"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+# ---------------------------------------------------------------------------
+# 3. LAUNCH VECTOR RESOLUTION
+# ---------------------------------------------------------------------------
 final_exec_args = []
 mode_upper = LAUNCH_MODE.strip().upper()
 
@@ -279,30 +245,41 @@ if mode_upper == "PYTHON":
                 break
         else:
             TARGET = "main.py"
-    final_exec_args = [sys.executable, TARGET]
+    final_exec_args = [sys.executable, "-B", "-u", TARGET] + shlex.split(TARGET_ARGS)
 
 elif mode_upper == "DOCKER_COMPOSE":
     DOCKER_BIN = shutil.which("docker") or "docker"
-    additional_flags = shlex.split(TARGET)
+    additional_flags = shlex.split(TARGET_ARGS)
     final_exec_args = [DOCKER_BIN, "compose"] + additional_flags + ["up"]
 
 elif mode_upper == "RAW":
     if not CUSTOM_RAW_COMMAND.strip():
-        print("CRITICAL LOGIC ERROR: LAUNCH_MODE is set to 'RAW' but 'CUSTOM_RAW_COMMAND' is empty!", file=sys.stderr)
+        print(
+            "CRITICAL LOGIC ERROR: LAUNCH_MODE='RAW' but CUSTOM_RAW_COMMAND is empty!",
+            file=sys.stderr,
+        )
         sys.exit(1)
     final_exec_args = shlex.split(CUSTOM_RAW_COMMAND)
 
-START_COMMAND_STRING = " ".join(f'"{arg}"' for arg in final_exec_args)
-if os.getenv("PYCHARM_HOSTED"):
-    IDE_CONTEXT = "PyCharm"
-elif os.getenv("VSCODE_PID"):
-    IDE_CONTEXT = "VS Code"
 else:
-    IDE_CONTEXT = "Terminal/Shell"
+    print(f"CRITICAL LOGIC ERROR: Unknown LAUNCH_MODE '{LAUNCH_MODE}'!", file=sys.stderr)
+    sys.exit(1)
 
-CONFIG_PAYLOAD = f"{START_COMMAND_STRING}|{HEARTBEAT_INTERVAL}|{HEARTBEAT_TIMEOUT}"
-CONFIG_FINGERPRINT = hashlib.sha256(CONFIG_PAYLOAD.encode('utf-8')).hexdigest()
+START_COMMAND_STRING = " ".join(f'"{arg}"' for arg in final_exec_args)
 
+# Fingerprint stable across OSes: for Python mode use a normalized form.
+LOGICAL_COMMAND_STRING = (
+    f"python {TARGET} {TARGET_ARGS}".strip()
+    if mode_upper == "PYTHON"
+    else START_COMMAND_STRING
+)
+CONFIG_PAYLOAD = f"{LOGICAL_COMMAND_STRING}|{HEARTBEAT_INTERVAL}|{HEARTBEAT_TIMEOUT}"
+CONFIG_FINGERPRINT = hashlib.sha256(CONFIG_PAYLOAD.encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# 4. RUNTIME STATE
+# ---------------------------------------------------------------------------
 child_process = None
 is_running = True
 db_disconnect_tracker = None
@@ -313,31 +290,84 @@ last_logged_status = {
     "leader": None,
     "forced_leader": None,
     "standby_count": None,
-    "status": None
+    "status": None,
 }
 
+# Pending shutdown reason shared between signal handlers and release_leadership()
+_pending_shutdown_reason = None
+# Set at the end of main() cleanup so the Windows ctrl handler can wait cleanly.
+_cleanup_done_event = threading.Event()
+
+
+def interruptible_sleep(seconds, step=0.25, proc=None):
+    """Sleep in short slices so shutdown signals or early child exit wake quickly."""
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while is_running:
+        if proc is not None and proc.poll() is not None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(step, remaining))
+
+
 try:
-    mongo_client = pymongo.MongoClient(MONGO_URI, serverSelectionTimeoutMS=4000, retryReads=True, retryWrites=True)
+    mongo_client = pymongo.MongoClient(
+        MONGO_URI, serverSelectionTimeoutMS=4000, retryReads=True, retryWrites=True
+    )
     db_collection = mongo_client[DATABASE_NAME][COLLECTION_NAME]
 except Exception as init_err:
     print(f"CRITICAL: Failed to initialize PyMongo pool: {init_err}", file=sys.stderr)
     sys.exit(1)
 
+
 # ---------------------------------------------------------------------------
-# 2. SYSTEM SIGNAL INTERCEPTION & CONTAINER-AWARE LIFECYCLE
+# 5. SIGNAL INTERCEPTION & CONTAINER-AWARE LIFECYCLE
 # ---------------------------------------------------------------------------
 def handle_shutdown_signal(signum, frame):
-    global is_running
-    logger.info(f"Received termination signal ({signal.Signals(signum).name}). Cleaning local environment...")
+    global is_running, _pending_shutdown_reason
+    # Signal handlers must stay lock-free and avoid blocking I/O; main() performs
+    # the actual cleanup and stamps the shutdown reason.
+    if not _pending_shutdown_reason:
+        _pending_shutdown_reason = "clean_shutdown"
     is_running = False
+
 
 signal.signal(signal.SIGINT, handle_shutdown_signal)
 signal.signal(signal.SIGTERM, handle_shutdown_signal)
 
+# Windows-only: catch OS shutdown / logoff / console close events.
+if IS_WINDOWS:
+    try:
+        import ctypes
+        import ctypes.wintypes
+
+        _WIN_CTRL_HANDLER_TYPE = ctypes.WINFUNCTYPE(
+            ctypes.wintypes.BOOL, ctypes.wintypes.DWORD
+        )
+
+        def _win_ctrl_handler(ctrl_type):
+            # 0=CTRL_C, 1=CTRL_BREAK, 2=CTRL_CLOSE, 5=CTRL_LOGOFF, 6=CTRL_SHUTDOWN
+            if ctrl_type in (2, 5, 6):
+                global is_running, _pending_shutdown_reason
+                _pending_shutdown_reason = "os_shutdown"
+                is_running = False
+                # Briefly hold off OS termination so main() can terminate the child
+                # and release the lease before the process is killed.
+                _cleanup_done_event.wait(timeout=4.5)
+            return False
+
+        _win_ctrl_handler_ref = _WIN_CTRL_HANDLER_TYPE(_win_ctrl_handler)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(_win_ctrl_handler_ref, True)
+        logger.debug("[SHUTDOWN] Windows console ctrl handler registered.")
+    except Exception as _win_err:
+        logger.warning(f"[SHUTDOWN] Could not register Windows ctrl handler: {_win_err}")
+
+
 def terminate_child():
     global child_process
 
-    if LAUNCH_MODE.strip().upper() == "DOCKER_COMPOSE":
+    if mode_upper == "DOCKER_COMPOSE":
         logger.warning("Executing proactive Docker Compose stack teardown sequence...")
         try:
             down_args = list(final_exec_args)
@@ -345,7 +375,10 @@ def terminate_child():
                 down_args[-1] = "down"
             else:
                 down_args = [shutil.which("docker") or "docker", "compose", "down"]
-            subprocess.run(down_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20, check=False)
+            subprocess.run(
+                down_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=20, check=False,
+            )
             logger.info("Docker infrastructure successfully verified down.")
         except Exception as e:
             logger.error(f"Failed to cleanly invoke stack teardown sequence: {e}")
@@ -353,8 +386,11 @@ def terminate_child():
     if child_process and child_process.poll() is None:
         if IS_WINDOWS:
             try:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(child_process.pid)],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(child_process.pid)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                child_process.wait(timeout=5)
             except Exception as e:
                 logger.error(f"Windows taskkill tree termination failed: {e}")
         else:
@@ -372,16 +408,20 @@ def terminate_child():
 
     child_process = None
 
+
 # ---------------------------------------------------------------------------
-# 3. TRANSITIONAL LEADER ELECTORATE (DETERMINISTIC LEASE MANAGEMENT)
+# 6. LEADER ELECTION PRIMITIVES (DETERMINISTIC LEASE MANAGEMENT)
 # ---------------------------------------------------------------------------
 def setup_database_indexes():
     try:
-        db_collection.create_index([("current_leader.node_id", pymongo.ASCENDING)], background=True)
+        db_collection.create_index(
+            [("current_leader.node_id", pymongo.ASCENDING)], background=True
+        )
         return True
     except PyMongoError as e:
         logger.error(f"Failed to optimize indexing configuration: {e}")
         return False
+
 
 def get_normalized_forced_leader(doc):
     forced_leader = doc.get("forced_leader", {}).get("node_alias")
@@ -389,9 +429,40 @@ def get_normalized_forced_leader(doc):
         return None
     return forced_leader
 
-def is_leader_active(doc):
+
+def get_cluster_doc_and_now():
+    """Fetch the cluster control document alongside MongoDB server UTC time ($$NOW)."""
+    fallback_now = datetime.now(timezone.utc)
+    try:
+        agg_fn = getattr(db_collection, "aggregate", None)
+        if callable(agg_fn):
+            docs = list(agg_fn([
+                {"$match": {"_id": SERVICE_ID}},
+                {"$addFields": {"_server_now": "$$NOW"}},
+            ]))
+            if not docs:
+                return None, fallback_now
+            doc = docs[0]
+            if isinstance(doc, dict):
+                server_now = doc.pop("_server_now", None) or fallback_now
+                if server_now.tzinfo is None:
+                    server_now = server_now.replace(tzinfo=timezone.utc)
+                return doc, server_now
+    except PyMongoError:
+        raise
+    except Exception as exc:
+        logger.debug(
+            f"[CLOCK] Server-time lookup unavailable, falling back to find_one: {exc}"
+        )
+    doc = db_collection.find_one({"_id": SERVICE_ID})
+    return doc, fallback_now
+
+
+def is_leader_active(doc, now=None):
     current_leader = doc.get("current_leader")
     if not current_leader:
+        return False
+    if not current_leader.get("node_id") or current_leader.get("status") == "offline":
         return False
 
     last_heartbeat = current_leader.get("last_heartbeat")
@@ -401,25 +472,29 @@ def is_leader_active(doc):
     try:
         if last_heartbeat.tzinfo is None:
             last_heartbeat = last_heartbeat.replace(tzinfo=timezone.utc)
-        time_since_heartbeat = (datetime.now(timezone.utc) - last_heartbeat).total_seconds()
-        return time_since_heartbeat < HEARTBEAT_TIMEOUT
+        ref_now = now or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        return (ref_now - last_heartbeat).total_seconds() < HEARTBEAT_TIMEOUT
     except Exception as e:
         logger.error(f"Error checking leader heartbeat: {e}")
         return False
 
-def is_forced_leader_currently_active(doc, forced_leader_node_alias):
+
+def is_forced_leader_currently_active(doc, forced_leader_node_alias, now=None):
     if not forced_leader_node_alias:
         return False
-
     current_leader = doc.get("current_leader", {})
     if current_leader.get("node_alias") != forced_leader_node_alias:
         return False
+    return is_leader_active(doc, now=now)
 
-    return is_leader_active(doc)
 
-def remove_stale_standby_nodes(doc):
+def remove_stale_standby_nodes(doc, now=None):
     standby_nodes = doc.get("standby_nodes", [])
-    current_time = datetime.now(timezone.utc)
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
     updated_standby_nodes = []
 
     for node in standby_nodes:
@@ -428,71 +503,148 @@ def remove_stale_standby_nodes(doc):
             try:
                 if last_heartbeat.tzinfo is None:
                     last_heartbeat = last_heartbeat.replace(tzinfo=timezone.utc)
-                time_since_heartbeat = (current_time - last_heartbeat).total_seconds()
-                if time_since_heartbeat < HEARTBEAT_TIMEOUT:
+                if (current_time - last_heartbeat).total_seconds() < HEARTBEAT_TIMEOUT:
                     updated_standby_nodes.append(node)
             except Exception as e:
                 logger.error(f"Error checking standby node heartbeat: {e}")
 
     return updated_standby_nodes
 
+
+def measure_internet_ping_ms(timeout_sec=PING_TIMEOUT_SEC):
+    """Measure TCP round-trip latency (ms) to the first reachable public endpoint."""
+    if not ENABLE_PING_TELEMETRY:
+        return None
+    for host, port in PING_TARGETS:
+        sock = None
+        try:
+            start = time.perf_counter()
+            sock = socket.create_connection((host, port), timeout=timeout_sec)
+            return round((time.perf_counter() - start) * 1000, 2)
+        except OSError:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    return None
+
+
+def _compute_best_ping_node(current_leader, standby_nodes, now=None):
+    """Return the active node (leader or standby) with the lowest internet ping."""
+    if not ENABLE_PING_TELEMETRY:
+        return None
+    ref_now = now or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+    candidates = []
+    if current_leader and is_leader_active({"current_leader": current_leader}, now=ref_now):
+        leader_ping = current_leader.get("internet_ping_ms")
+        if isinstance(leader_ping, (int, float)):
+            candidates.append({
+                "node_alias": current_leader.get("node_alias"),
+                "node_id": current_leader.get("node_id"),
+                "role": "leader",
+                "internet_ping_ms": float(leader_ping),
+                "updated_at": ref_now,
+            })
+
+    for node in (standby_nodes or []):
+        node_ping = node.get("internet_ping_ms")
+        if isinstance(node_ping, (int, float)):
+            candidates.append({
+                "node_alias": node.get("node_alias"),
+                "node_id": node.get("node_id"),
+                "role": "standby",
+                "internet_ping_ms": float(node_ping),
+                "updated_at": ref_now,
+            })
+
+    if not candidates:
+        return None
+    return min(candidates, key=lambda item: item["internet_ping_ms"])
+
+
+# ---------------------------------------------------------------------------
+# 7. STANDBY HEARTBEAT MANAGEMENT
+# ---------------------------------------------------------------------------
 def update_standby_node_heartbeat():
     try:
-        current_time = datetime.now(timezone.utc)
-        doc = db_collection.find_one({"_id": SERVICE_ID})
+        doc, current_time = get_cluster_doc_and_now()
         if not doc:
             return
 
-        updated_standby_nodes = remove_stale_standby_nodes(doc)
+        internet_ping_ms = measure_internet_ping_ms()
+        updated_standby_nodes = remove_stale_standby_nodes(doc, now=current_time)
+
+        standby_entry = {
+            "node_id": NODE_ID,
+            "node_alias": NODE_ALIAS,
+            "hostname": HOSTNAME,
+            "last_heartbeat": current_time,
+            "internet_ping_ms": internet_ping_ms,
+            "os": OS_INFO,
+            "python_version": PYTHON_VERSION,
+        }
 
         node_found = False
         for i, node in enumerate(updated_standby_nodes):
             if node.get("node_id") == NODE_ID:
-                updated_standby_nodes[i] = {
-                    "node_id": NODE_ID,
-                    "node_alias": NODE_ALIAS,
-                    "hostname": HOSTNAME,
-                    "last_heartbeat": current_time,
-                    "os": OS_INFO,
-                    "python_version": PYTHON_VERSION
-                }
+                updated_standby_nodes[i] = standby_entry
                 node_found = True
                 break
-
         if not node_found:
-            updated_standby_nodes.append({
-                "node_id": NODE_ID,
-                "node_alias": NODE_ALIAS,
-                "hostname": HOSTNAME,
-                "last_heartbeat": current_time,
-                "os": OS_INFO,
-                "python_version": PYTHON_VERSION
-            })
+            updated_standby_nodes.append(standby_entry)
+
+        best_ping_node = _compute_best_ping_node(
+            doc.get("current_leader", {}), updated_standby_nodes, now=current_time
+        )
 
         db_collection.update_one(
             {"_id": SERVICE_ID},
-            {"$set": {"standby_nodes": updated_standby_nodes}}
+            {"$set": {
+                "standby_nodes": updated_standby_nodes,
+                "best_ping_node": best_ping_node,
+            }},
         )
-        logger.debug("[STANDBY HEARTBEAT] Updated standby heartbeat successfully")
+        ping_label = f"{internet_ping_ms}ms" if internet_ping_ms is not None else "N/A"
+        logger.debug(f"[STANDBY HEARTBEAT] Updated standby heartbeat (Ping: {ping_label})")
     except Exception as e:
         logger.error(f"Failed to update standby heartbeat: {e}")
 
+
 def remove_self_from_standby():
     try:
-        doc = db_collection.find_one({"_id": SERVICE_ID})
+        doc, current_time = get_cluster_doc_and_now()
         if not doc:
             return
 
-        updated_standby_nodes = [node for node in doc.get("standby_nodes", []) if node.get("node_id") != NODE_ID]
+        updated_standby_nodes = [
+            node for node in remove_stale_standby_nodes(doc, now=current_time)
+            if node.get("node_id") != NODE_ID
+        ]
+        best_ping_node = _compute_best_ping_node(
+            doc.get("current_leader", {}), updated_standby_nodes, now=current_time
+        )
 
         db_collection.update_one(
             {"_id": SERVICE_ID},
-            {"$set": {"standby_nodes": updated_standby_nodes}}
+            {"$set": {
+                "standby_nodes": updated_standby_nodes,
+                "best_ping_node": best_ping_node,
+            }},
         )
         logger.debug("[STANDBY] Removed self from standby nodes")
     except Exception as e:
         logger.error(f"Failed to remove self from standby nodes: {e}")
 
+
+# ---------------------------------------------------------------------------
+# 8. CLUSTER BOOTSTRAP & LEASE RELEASE
+# ---------------------------------------------------------------------------
 def bootstrap_and_validate_lock():
     try:
         doc = db_collection.find_one({"_id": SERVICE_ID})
@@ -510,40 +662,44 @@ def bootstrap_and_validate_lock():
                     "pid": None,
                     "started_at": None,
                     "heartbeat_count": 0,
+                    "internet_ping_ms": None,
                     "os": None,
-                    "python_version": None
+                    "python_version": None,
+                    "shutdown_reason": None,
+                    "shutdown_at": None,
                 },
-                "forced_leader": {
-                    "node_alias": None
-                },
+                "forced_leader": {"node_alias": None},
                 "standby_nodes": [],
+                "best_ping_node": None,
                 "leader_history": [],
                 "last_crash": None,
                 "statistics": {
                     "leader_changes": 0,
                     "bot_restarts": 0,
-                    "forced_takeovers": 0
+                    "forced_takeovers": 0,
                 },
-                "config_fingerprint": CONFIG_FINGERPRINT
+                "config_fingerprint": CONFIG_FINGERPRINT,
             }
             try:
                 db_collection.insert_one(initial_state)
+                doc = initial_state
                 logger.info("Successfully bootstrapped the missing cluster control record.")
             except DuplicateKeyError:
-                pass
+                doc = db_collection.find_one({"_id": SERVICE_ID})
         else:
-            forced_leader = get_normalized_forced_leader(doc)
             doc_forced_leader = doc.get("forced_leader", {}).get("node_alias")
             if doc_forced_leader == "":
                 logger.info("Normalizing forced_leader from empty string to None")
                 db_collection.update_one(
                     {"_id": SERVICE_ID},
-                    {"$set": {"forced_leader.node_alias": None}}
+                    {"$set": {"forced_leader.node_alias": None}},
                 )
 
             updates = {}
             if "standby_nodes" not in doc:
                 updates["standby_nodes"] = []
+            if "best_ping_node" not in doc:
+                updates["best_ping_node"] = None
             if "leader_history" not in doc:
                 updates["leader_history"] = []
             if "last_crash" not in doc:
@@ -552,69 +708,259 @@ def bootstrap_and_validate_lock():
                 updates["statistics"] = {
                     "leader_changes": 0,
                     "bot_restarts": 0,
-                    "forced_takeovers": 0
+                    "forced_takeovers": 0,
                 }
             if "watchdog_version" not in doc:
                 updates["watchdog_version"] = WATCHDOG_VERSION
+            if "current_leader" in doc:
+                if "internet_ping_ms" not in doc.get("current_leader", {}):
+                    updates["current_leader.internet_ping_ms"] = None
+                if "shutdown_reason" not in doc.get("current_leader", {}):
+                    updates["current_leader.shutdown_reason"] = None
+                if "shutdown_at" not in doc.get("current_leader", {}):
+                    updates["current_leader.shutdown_at"] = None
 
             if updates:
                 db_collection.update_one({"_id": SERVICE_ID}, {"$set": updates})
 
         if doc and doc.get("config_fingerprint") != CONFIG_FINGERPRINT:
-            logger.critical("🚨 CONFIGURATION FINGERPRINT MISMATCH! Execution immediately halted.")
-            sys.exit(1)
+            logger.critical(
+                "🚨 CONFIGURATION FINGERPRINT MISMATCH! Execution immediately halted."
+            )
+            return False
 
         return True
 
     except (ConnectionFailure, PyMongoError) as e:
         logger.error(f"Error checking cluster validation status: {e}. Retrying pool in 5s...")
-        time.sleep(5)
+        interruptible_sleep(5)
         return False
 
-def release_leadership(doc=None):
+
+def release_leadership(doc=None, reason=None):
     global heartbeat_counter
     try:
-        current_time = datetime.now(timezone.utc)
         query = {"_id": SERVICE_ID, "current_leader.node_id": NODE_ID}
-        
+
         if not doc:
-            doc = db_collection.find_one(query)
-        
+            doc, current_time = get_cluster_doc_and_now()
+            if doc and doc.get("current_leader", {}).get("node_id") != NODE_ID:
+                doc = None
+        else:
+            current_time = datetime.now(timezone.utc)
+
         if doc:
-            logger.info("[LEADER STATUS] Stepping down as leader - was previously active node")
-            
-            leader_history = doc.get("leader_history", [])
             current_leader = doc.get("current_leader", {})
+            already_offline = current_leader.get("status") == "offline"
+            if not already_offline:
+                logger.info("[LEADER STATUS] Stepping down as leader - was previously active node")
+
+            leader_history = list(doc.get("leader_history", []))
             started_at = current_leader.get("started_at")
-            
-            if started_at:
+
+            if started_at and not already_offline:
                 leader_history.append({
                     "node_alias": current_leader.get("node_alias"),
                     "started_at": started_at,
-                    "ended_at": current_time
+                    "ended_at": current_time,
                 })
-                
                 if len(leader_history) > MAX_LEADER_HISTORY:
                     leader_history = leader_history[-MAX_LEADER_HISTORY:]
-            
+
+            effective_reason = reason or _pending_shutdown_reason or "unknown"
+            active_standby = remove_stale_standby_nodes(doc, now=current_time)
+            best_ping_node = _compute_best_ping_node({}, active_standby, now=current_time)
+
             update = {
                 "$set": {
                     "current_leader.status": "offline",
-                    "leader_history": leader_history
+                    "current_leader.started_at": None,
+                    "current_leader.pid": None,
+                    "current_leader.internet_ping_ms": None,
+                    "current_leader.shutdown_reason": effective_reason,
+                    "current_leader.shutdown_at": current_time,
+                    "best_ping_node": best_ping_node,
+                    "leader_history": leader_history,
                 }
             }
-            db_collection.update_one(query, update)
-        
+            res = db_collection.update_one(query, update)
+            if res.matched_count > 0:
+                logger.info(f"Released leadership lock successfully (reason: '{effective_reason}').")
+            else:
+                logger.debug("Leadership lock already reassigned before release update.")
+        else:
+            logger.debug("Release skipped: this node is no longer recorded as current leader.")
+
         heartbeat_counter = 0
-        logger.info("Released leadership lock successfully.")
     except Exception as e:
         logger.error(f"Failed to issue clean leadership release: {e}")
 
-def try_acquire_or_maintain_leadership(force_check_only=False, update_telemetry=False):
-    global db_disconnect_tracker, heartbeat_counter
+
+def _describe_previous_node(node_alias, shutdown_reason):
+    """Human-readable explanation of why the previous leader stopped."""
+    if not node_alias:
+        return "No previous leader — first node to claim leadership."
+    reason_map = {
+        "clean_shutdown": "was shut down cleanly (SIGINT/SIGTERM — normal stop or Ctrl+C).",
+        "os_shutdown": "was stopped by the OS (system shutdown, logoff, or console close event).",
+        "crash_limit_exceeded": "stepped down after breaching the local bot restart limit.",
+        "administrative_override": "stepped down due to a forced leader override.",
+        "heartbeat_lost": "stopped sending heartbeats — likely sudden power loss, crash, or network outage.",
+        "unknown": "stopped for an unknown reason.",
+    }
+    detail = reason_map.get(shutdown_reason or "unknown", f"stopped (reason: {shutdown_reason}).")
+    return f"Previous node '{node_alias}' {detail}"
+
+
+# ---------------------------------------------------------------------------
+# 9. LEADERSHIP CLAIM / MAINTENANCE
+# ---------------------------------------------------------------------------
+def _execute_leadership_claim(
+    doc,
+    current_time,
+    takeover_reason,
+    is_this_node_active_leader,
+    is_forced_claim=False,
+):
+    """Apply an atomic lease claim/renewal in MongoDB for forced or normal election."""
+    global heartbeat_counter, db_disconnect_tracker, is_running
+
+    current_leader = doc.get("current_leader", {})
+    previous_leader_alias = current_leader.get("node_alias")
+    was_this_node_leader_before = is_this_node_active_leader
+
+    if not was_this_node_leader_before:
+        doc_fp = doc.get("config_fingerprint")
+        if doc_fp and doc_fp != CONFIG_FINGERPRINT:
+            logger.critical("🚨 CONFIGURATION FINGERPRINT MISMATCH! Refusing leadership takeover.")
+            is_running = False
+            return False
+
+        if is_forced_claim:
+            logger.info("[LEADER STATUS] This is the forced leader! Attempting to take over leadership...")
+            if previous_leader_alias and previous_leader_alias != NODE_ALIAS:
+                logger.warning(f"[LEADER STATUS] Taking over from previous leader: {previous_leader_alias}")
+        else:
+            logger.warning(
+                f"[LEADER STATUS] Previous leader {previous_leader_alias if previous_leader_alias else 'No leader'} - claiming leadership"
+            )
+
+    leader_history = list(doc.get("leader_history", []))
+    if (
+        not was_this_node_leader_before
+        and previous_leader_alias
+        and current_leader.get("status") != "offline"
+        and current_leader.get("started_at")
+    ):
+        leader_history.append({
+            "node_alias": previous_leader_alias,
+            "started_at": current_leader.get("started_at"),
+            "ended_at": current_time,
+        })
+        if len(leader_history) > MAX_LEADER_HISTORY:
+            leader_history = leader_history[-MAX_LEADER_HISTORY:]
+
+    if was_this_node_leader_before:
+        heartbeat_counter += 1
+    else:
+        heartbeat_counter = 1
+
+    stats = dict(doc.get("statistics") or {"leader_changes": 0, "bot_restarts": 0, "forced_takeovers": 0})
+    if not was_this_node_leader_before:
+        stats["leader_changes"] = stats.get("leader_changes", 0) + 1
+        if is_forced_claim:
+            stats["forced_takeovers"] = stats.get("forced_takeovers", 0) + 1
+
+    # Capture the reason locally without mutating the live doc before the CAS.
+    prev_shutdown_reason = current_leader.get("shutdown_reason") if not was_this_node_leader_before else None
+    if not was_this_node_leader_before and previous_leader_alias and not prev_shutdown_reason:
+        prev_shutdown_reason = "heartbeat_lost"
+
+    if is_forced_claim:
+        filter_query = {"_id": SERVICE_ID}
+    else:
+        filter_query = {
+            "_id": SERVICE_ID,
+            "$expr": {
+                "$or": [
+                    {"$eq": ["$current_leader.node_id", NODE_ID]},
+                    {"$eq": ["$current_leader.node_id", None]},
+                    {"$eq": ["$current_leader.status", "offline"]},
+                    {"$eq": ["$current_leader.last_heartbeat", None]},
+                    {"$gt": [
+                        "$$NOW",
+                        {"$add": ["$current_leader.last_heartbeat", HEARTBEAT_TIMEOUT * 1000]},
+                    ]},
+                ]
+            },
+        }
+
+    active_pid = child_process.pid if (child_process and child_process.poll() is None) else None
+    internet_ping_ms = measure_internet_ping_ms()
+    active_standby = [
+        node for node in remove_stale_standby_nodes(doc, now=current_time)
+        if node.get("node_id") != NODE_ID
+    ]
+    best_ping_node = _compute_best_ping_node(
+        {
+            "node_id": NODE_ID,
+            "node_alias": NODE_ALIAS,
+            "status": "active",
+            "last_heartbeat": current_time,
+            "internet_ping_ms": internet_ping_ms,
+        },
+        active_standby,
+        now=current_time,
+    )
+    update_modifier = {
+        "$set": {
+            "current_leader.node_id": NODE_ID,
+            "current_leader.node_alias": NODE_ALIAS,
+            "current_leader.status": "active",
+            "current_leader.hostname": HOSTNAME,
+            "current_leader.os": OS_INFO,
+            "current_leader.python_version": PYTHON_VERSION,
+            "current_leader.heartbeat_count": heartbeat_counter,
+            "current_leader.pid": active_pid,
+            "current_leader.internet_ping_ms": internet_ping_ms,
+            "current_leader.shutdown_reason": None,
+            "current_leader.shutdown_at": None,
+            "best_ping_node": best_ping_node,
+            "leader_history": leader_history,
+            "statistics": stats,
+            "watchdog_version": WATCHDOG_VERSION,
+            "config_fingerprint": CONFIG_FINGERPRINT,
+        },
+        "$currentDate": {"current_leader.last_heartbeat": True},
+    }
+
+    if not was_this_node_leader_before:
+        update_modifier["$set"]["current_leader.started_at"] = current_time
+
+    result = db_collection.find_one_and_update(
+        filter_query,
+        update_modifier,
+        upsert=False,
+        return_document=pymongo.ReturnDocument.AFTER,
+    )
+
+    became_leader = bool(result and result.get("current_leader", {}).get("node_id") == NODE_ID)
+    if became_leader and not was_this_node_leader_before:
+        logger.info(f"🎉 [TAKEOVER COMPLETE!] Took over as leader at {format_utc(current_time)}")
+        logger.info("📋 [TAKEOVER DETAILS]:")
+        logger.info(f"   • Previous node : {previous_leader_alias if previous_leader_alias else 'None'}")
+        logger.info(f"   • Previous node status: {_describe_previous_node(previous_leader_alias, prev_shutdown_reason)}")
+        logger.info(f"   • Reason        : {takeover_reason}")
+
+    db_disconnect_tracker = None
+    return became_leader
+
+
+def try_acquire_or_maintain_leadership(force_check_only=False):
+    global db_disconnect_tracker
 
     try:
-        doc = db_collection.find_one({"_id": SERVICE_ID})
+        doc, current_time = get_cluster_doc_and_now()
         if not doc:
             return False
 
@@ -624,10 +970,11 @@ def try_acquire_or_maintain_leadership(force_check_only=False, update_telemetry=
         current_leader = doc.get("current_leader", {})
         current_leader_node_alias = current_leader.get("node_alias")
         is_this_node_current_leader = (current_leader.get("node_id") == NODE_ID)
-        is_current_leader_active = is_leader_active(doc)
+        is_this_node_active_leader = is_this_node_current_leader and current_leader.get("status") != "offline"
+        is_current_leader_active = is_leader_active(doc, now=current_time)
 
         standby_nodes_count = len(doc.get("standby_nodes", []))
-        
+
         status_changed = False
         if last_logged_status["leader"] != current_leader_node_alias:
             last_logged_status["leader"] = current_leader_node_alias
@@ -638,7 +985,7 @@ def try_acquire_or_maintain_leadership(force_check_only=False, update_telemetry=
         if last_logged_status["standby_count"] != standby_nodes_count:
             last_logged_status["standby_count"] = standby_nodes_count
             status_changed = True
-        
+
         if status_changed:
             logger.info(f"[LEADER STATUS] Forced leader: '{forced_leader}', This node is forced leader: {this_node_is_forced_leader}")
             logger.info(f"[LEADER STATUS] Current leader: '{current_leader_node_alias}', Active: {is_current_leader_active}")
@@ -647,443 +994,272 @@ def try_acquire_or_maintain_leadership(force_check_only=False, update_telemetry=
 
         if force_check_only:
             db_disconnect_tracker = None
-
-            if is_this_node_current_leader:
+            if is_this_node_active_leader:
                 if forced_leader and not this_node_is_forced_leader:
-                    is_fl_active = is_forced_leader_currently_active(doc, forced_leader)
-                    if is_fl_active:
-                        logger.warning(f"[LEADER STATUS] Administrative override active! Forced leader '{forced_leader}' is active. Stepping down.")
+                    if is_forced_leader_currently_active(doc, forced_leader, now=current_time):
+                        logger.warning(
+                            f"[LEADER STATUS] Administrative override active! Forced leader '{forced_leader}' is active. Stepping down."
+                        )
                         return False
                 return True
             return False
 
-        current_time = datetime.now(timezone.utc)
-        
         if this_node_is_forced_leader:
-            previous_leader_alias = current_leader_node_alias
-            was_this_node_leader_before = is_this_node_current_leader
-            
-            if not was_this_node_leader_before:
-                logger.info("[LEADER STATUS] This is the forced leader! Attempting to take over leadership...")
-                if previous_leader_alias and previous_leader_alias != NODE_ALIAS:
-                    logger.warning(f"[LEADER STATUS] Taking over from previous leader: {previous_leader_alias}")
-            
-            leader_history = doc.get("leader_history", [])
-            if not was_this_node_leader_before and current_leader_node_alias:
-                leader_history.append({
-                    "node_alias": current_leader_node_alias,
-                    "started_at": current_leader.get("started_at"),
-                    "ended_at": current_time
-                })
-                if len(leader_history) > MAX_LEADER_HISTORY:
-                    leader_history = leader_history[-MAX_LEADER_HISTORY:]
-            
-            if is_this_node_current_leader:
-                heartbeat_counter += 1
-            else:
-                heartbeat_counter = 1
-            
-            stats = doc.get("statistics", {"leader_changes": 0, "bot_restarts": 0, "forced_takeovers": 0})
-            if not was_this_node_leader_before:
-                stats["leader_changes"] += 1
-                stats["forced_takeovers"] += 1
-            
-            update_modifier = {
-                "$set": {
-                    "current_leader.node_id": NODE_ID,
-                    "current_leader.node_alias": NODE_ALIAS,
-                    "current_leader.status": "active",
-                    "current_leader.hostname": HOSTNAME,
-                    "current_leader.node_ip": NODE_IP,
-                    "current_leader.os": OS_INFO,
-                    "current_leader.python_version": PYTHON_VERSION,
-                    "current_leader.heartbeat_count": heartbeat_counter,
-                    "leader_history": leader_history,
-                    "statistics": stats,
-                    "watchdog_version": WATCHDOG_VERSION,
-                    "config_fingerprint": CONFIG_FINGERPRINT
-                },
-                "$currentDate": {
-                    "current_leader.last_heartbeat": True
-                }
-            }
-            
-            if not was_this_node_leader_before:
-                update_modifier["$set"]["current_leader.started_at"] = current_time
-            
-            if child_process and child_process.poll() is None:
-                update_modifier["$set"]["current_leader.pid"] = child_process.pid
-
-            result = db_collection.find_one_and_update(
-                {"_id": SERVICE_ID},
-                update_modifier,
-                upsert=False,
-                return_document=pymongo.ReturnDocument.AFTER
+            return _execute_leadership_claim(
+                doc=doc,
+                current_time=current_time,
+                takeover_reason="This node is the configured forced leader",
+                is_this_node_active_leader=is_this_node_active_leader,
+                is_forced_claim=True,
             )
 
-            became_leader = result and result.get("current_leader", {}).get("node_id") == NODE_ID
-            if became_leader and not is_this_node_current_leader:
-                takeover_time = current_time.strftime("%Y-%m-%d %H:%M:%S UTC")
-                logger.info(f"🎉 [TAKEOVER COMPLETE!] Took over as leader at {takeover_time}")
-                logger.info(f"📋 [TAKEOVER DETAILS]:")
-                logger.info(f"   • Previous leader: {previous_leader_alias if previous_leader_alias else 'No previous leader'}")
-                logger.info(f"   • This node IP: {NODE_IP}")
-                logger.info("   • Reason: This node is the configured forced leader")
-
-            db_disconnect_tracker = None
-            return became_leader
-
         if forced_leader:
-            is_fl_active = is_forced_leader_currently_active(doc, forced_leader)
-            if is_fl_active:
+            if is_forced_leader_currently_active(doc, forced_leader, now=current_time):
                 if last_logged_status["status"] != "waiting_for_fl":
                     logger.info(f"[LEADER STATUS] Waiting for forced leader '{forced_leader}' - it's currently active")
                     last_logged_status["status"] = "waiting_for_fl"
                 return False
-            else:
-                if last_logged_status["status"] != "fl_offline":
-                    logger.warning(f"[LEADER STATUS] Forced leader '{forced_leader}' is offline! Any node can take over!")
-                    last_logged_status["status"] = "fl_offline"
+            if last_logged_status["status"] != "fl_offline":
+                logger.warning(f"[LEADER STATUS] Forced leader '{forced_leader}' is offline! Any node can take over!")
+                last_logged_status["status"] = "fl_offline"
 
-        should_attempt_takeover = False
-        takeover_reason = ""
-        if not forced_leader:
-            if not is_current_leader_active or is_this_node_current_leader:
-                should_attempt_takeover = True
-                if is_this_node_current_leader:
-                    takeover_reason = "Continuing as current leader"
-                elif not current_leader_node_alias or current_leader_node_alias == NODE_ALIAS:
-                    takeover_reason = "No active leader, claiming leadership"
-                else:
-                    last_heartbeat = current_leader.get("last_heartbeat")
-                    if last_heartbeat:
-                        try:
-                            if last_heartbeat.tzinfo is None:
-                                last_heartbeat = last_heartbeat.replace(tzinfo=timezone.utc)
-                            time_since_heartbeat = (datetime.now(timezone.utc) - last_heartbeat).total_seconds()
-                            takeover_reason = f"Previous leader {current_leader_node_alias} heartbeat expired (last heartbeat: {last_heartbeat.strftime('%Y-%m-%d %H:%M:%S UTC')})"
-                        except Exception as e:
-                            takeover_reason = f"Previous leader {current_leader_node_alias} heartbeat unreadable"
-                    else:
-                        takeover_reason = f"Previous leader {current_leader_node_alias} has no heartbeat"
-        else:
-            if not is_current_leader_active or is_this_node_current_leader:
-                should_attempt_takeover = True
-                if is_this_node_current_leader:
-                    takeover_reason = "Continuing as current leader (forced leader is offline)"
-                elif not current_leader_node_alias or current_leader_node_alias == NODE_ALIAS:
-                    takeover_reason = "Forced leader is offline, no active leader, claiming leadership"
-                else:
-                    last_heartbeat = current_leader.get("last_heartbeat")
-                    if last_heartbeat:
-                        try:
-                            if last_heartbeat.tzinfo is None:
-                                last_heartbeat = last_heartbeat.replace(tzinfo=timezone.utc)
-                            time_since_heartbeat = (datetime.now(timezone.utc) - last_heartbeat).total_seconds()
-                            takeover_reason = f"Forced leader {forced_leader} is offline! Previous leader {current_leader_node_alias} heartbeat expired (last heartbeat: {last_heartbeat.strftime('%Y-%m-%d %H:%M:%S UTC')})"
-                        except Exception as e:
-                            takeover_reason = f"Forced leader {forced_leader} is offline! Previous leader {current_leader_node_alias} heartbeat unreadable"
-                    else:
-                        takeover_reason = f"Forced leader {forced_leader} is offline! Previous leader {current_leader_node_alias} has no heartbeat"
-
-        if should_attempt_takeover:
-            previous_leader_alias = current_leader_node_alias
-            was_this_node_leader_before = is_this_node_current_leader
-            
-            if not was_this_node_leader_before:
-                logger.warning(f"[LEADER STATUS] Previous leader {previous_leader_alias if previous_leader_alias else 'No leader'} - taking over")
-            
-            leader_history = doc.get("leader_history", [])
-            if not was_this_node_leader_before and current_leader_node_alias:
-                leader_history.append({
-                    "node_alias": current_leader_node_alias,
-                    "started_at": current_leader.get("started_at"),
-                    "ended_at": current_time
-                })
-                if len(leader_history) > MAX_LEADER_HISTORY:
-                    leader_history = leader_history[-MAX_LEADER_HISTORY:]
-            
-            if is_this_node_current_leader:
-                heartbeat_counter += 1
-            else:
-                heartbeat_counter = 1
-            
-            stats = doc.get("statistics", {"leader_changes": 0, "bot_restarts": 0, "forced_takeovers": 0})
-            if not was_this_node_leader_before:
-                stats["leader_changes"] += 1
-
-            filter_query = {
-                "_id": SERVICE_ID,
-                "$expr": {
-                    "$or": [
-                        {"$eq": ["$current_leader.node_id", NODE_ID]},
-                        {"$eq": ["$current_leader.node_id", None]},
-                        {"$gt": [
-                            "$$NOW",
-                            {"$add": ["$current_leader.last_heartbeat", HEARTBEAT_TIMEOUT * 1000]}
-                        ]}
-                    ]
-                }
-            }
-
-            update_modifier = {
-                "$set": {
-                    "current_leader.node_id": NODE_ID,
-                    "current_leader.node_alias": NODE_ALIAS,
-                    "current_leader.status": "active",
-                    "current_leader.hostname": HOSTNAME,
-                    "current_leader.node_ip": NODE_IP,
-                    "current_leader.os": OS_INFO,
-                    "current_leader.python_version": PYTHON_VERSION,
-                    "current_leader.heartbeat_count": heartbeat_counter,
-                    "leader_history": leader_history,
-                    "statistics": stats,
-                    "watchdog_version": WATCHDOG_VERSION,
-                    "config_fingerprint": CONFIG_FINGERPRINT
-                },
-                "$currentDate": {
-                    "current_leader.last_heartbeat": True
-                }
-            }
-            
-            if not was_this_node_leader_before:
-                update_modifier["$set"]["current_leader.started_at"] = current_time
-            
-            if child_process and child_process.poll() is None:
-                update_modifier["$set"]["current_leader.pid"] = child_process.pid
-
-            result = db_collection.find_one_and_update(
-                filter_query,
-                update_modifier,
-                upsert=False,
-                return_document=pymongo.ReturnDocument.AFTER
-            )
-
-            became_leader = result and result.get("current_leader", {}).get("node_id") == NODE_ID
-            if became_leader and not is_this_node_current_leader:
-                takeover_time = current_time.strftime("%Y-%m-%d %H:%M:%S UTC")
-                logger.info(f"🎉 [TAKEOVER COMPLETE!] Took over as leader at {takeover_time}")
-                logger.info("📋 [TAKEOVER DETAILS]:")
-                logger.info(f"   • Previous leader: {previous_leader_alias if previous_leader_alias else 'No previous leader'}")
-                logger.info(f"   • This node IP: {NODE_IP}")
-                logger.info(f"   • Reason: {takeover_reason}")
-
-            db_disconnect_tracker = None
-            return became_leader
-        else:
+        if is_current_leader_active and not is_this_node_active_leader:
             return False
+
+        fl_prefix = f"Forced leader {forced_leader} is offline" if forced_leader else ""
+        if is_this_node_active_leader:
+            takeover_reason = "Continuing as current leader" + (f" ({fl_prefix.lower()})" if fl_prefix else "")
+        elif not current_leader_node_alias or current_leader_node_alias == NODE_ALIAS:
+            takeover_reason = f"{fl_prefix}, no active leader, claiming leadership" if fl_prefix else "No active leader, claiming leadership"
+        elif current_leader.get("status") == "offline":
+            base = f"Previous leader {current_leader_node_alias} stepped down ({current_leader.get('shutdown_reason') or 'offline'})"
+            takeover_reason = f"{fl_prefix}! {base}" if fl_prefix else base
+        else:
+            last_heartbeat = current_leader.get("last_heartbeat")
+            if last_heartbeat:
+                try:
+                    if last_heartbeat.tzinfo is None:
+                        last_heartbeat = last_heartbeat.replace(tzinfo=timezone.utc)
+                    base = f"Previous leader {current_leader_node_alias} heartbeat expired (last heartbeat: {format_utc(last_heartbeat)})"
+                except Exception:
+                    base = f"Previous leader {current_leader_node_alias} heartbeat unreadable"
+            else:
+                base = f"Previous leader {current_leader_node_alias} has no heartbeat"
+            takeover_reason = f"{fl_prefix}! {base}" if fl_prefix else base
+
+        return _execute_leadership_claim(
+            doc=doc,
+            current_time=current_time,
+            takeover_reason=takeover_reason,
+            is_this_node_active_leader=is_this_node_active_leader,
+            is_forced_claim=False,
+        )
 
     except (ConnectionFailure, PyMongoError) as e:
         logger.error(f"Database network communication fault: {e}")
-
         if db_disconnect_tracker is None:
             db_disconnect_tracker = time.time()
-
         if (time.time() - db_disconnect_tracker) > MAX_NETWORK_GRACE_S:
             logger.critical(f"🚨 CIRCUIT BREAKER TRIPPED! DB offline >{MAX_NETWORK_GRACE_S}s. Dropping lease.")
             return False
-
         return True
 
+
 # ---------------------------------------------------------------------------
-# 4. RUNTIME MAIN LOOP
+# 10. RUNTIME MAIN LOOP
 # ---------------------------------------------------------------------------
 def main():
     global child_process, is_running
 
-    print(f"======================================================================", flush=True)
+    print("======================================================================", flush=True)
     print(f"🔥 HA PROCESS WATCHDOG ACTIVE | Mode: {LAUNCH_MODE}", flush=True)
     print(f"Service ID : {SERVICE_ID}", flush=True)
     print(f"NODE ALIAS : {NODE_ALIAS}", flush=True)
     print(f"Vector     : {final_exec_args}", flush=True)
     print(f"Version    : {WATCHDOG_VERSION}", flush=True)
-    print(f"======================================================================\n", flush=True)
-
-    logger.info(f"[STARTUP] Waiting {startup_delay:.2f}s before starting (randomized startup delay)")
-    time.sleep(startup_delay)
-
-    if not setup_database_indexes() or not bootstrap_and_validate_lock():
-        return
+    print("======================================================================\n", flush=True)
 
     is_leader = False
-    local_failures = 0
-    last_heartbeat_time = 0
-    last_standby_heartbeat_time = 0
+    try:
+        logger.info(f"[STARTUP] Waiting {startup_delay:.2f}s before starting (randomized startup delay)")
+        interruptible_sleep(startup_delay)
+        if not is_running:
+            return
 
-    while is_running:
-        try:
-            # --- STANDBY MONITORING LAYER ---
-            if not is_leader:
-                if last_logged_status["status"] != "standby":
-                    logger.info("[STATUS] This node is standby, checking for leadership...")
-                    last_logged_status["status"] = "standby"
+        if not setup_database_indexes() or not bootstrap_and_validate_lock():
+            return
 
-                current_time = time.time()
-                if current_time - last_standby_heartbeat_time >= HEARTBEAT_INTERVAL:
-                    update_standby_node_heartbeat()
-                    last_standby_heartbeat_time = current_time
+        local_failures = 0
+        last_heartbeat_time = 0
+        last_standby_heartbeat_time = 0
+        last_lease_check_time = 0
+        reacquire_cooldown_until = 0
 
-                if not try_acquire_or_maintain_leadership(update_telemetry=True):
-                    time.sleep(CHECK_INTERVAL)
-                    continue
+        while is_running:
+            try:
+                # --- STANDBY MONITORING LAYER ---
+                if not is_leader:
+                    if last_logged_status["status"] != "standby":
+                        logger.info("[STATUS] This node is standby, checking for leadership...")
+                        last_logged_status["status"] = "standby"
 
-                if not bootstrap_and_validate_lock():
-                    release_leadership()
-                    time.sleep(CHECK_INTERVAL)
-                    continue
+                    current_time = time.time()
+                    if current_time - last_standby_heartbeat_time >= HEARTBEAT_INTERVAL:
+                        update_standby_node_heartbeat()
+                        last_standby_heartbeat_time = current_time
 
-                remove_self_from_standby()
-
-                is_leader = True
-                local_failures = 0
-
-            # --- ACTIVE SUPERVISOR LAYER ---
-            if is_leader:
-                if child_process is None or child_process.poll() is not None:
-                    if child_process and child_process.poll() is not None:
-                        exit_code = child_process.poll()
-                        local_failures += 1
-                        logger.warning(f"[BOT STATUS] Bot process crashed (Exit code: {exit_code}). Failures: {local_failures}/{LOCAL_RETRY_LIMIT}")
-                        
-                        try:
-                            current_time = datetime.now(timezone.utc)
-                            stats = db_collection.find_one({"_id": SERVICE_ID}, {"statistics": 1})
-                            if stats:
-                                stats = stats.get("statistics", {"leader_changes": 0, "bot_restarts": 0, "forced_takeovers": 0})
-                                stats["bot_restarts"] += 1
-                                db_collection.update_one(
-                                    {"_id": SERVICE_ID},
-                                    {"$set": {
-                                        "last_crash": {
-                                            "exit_code": exit_code,
-                                            "timestamp": current_time,
-                                            "node_alias": NODE_ALIAS
-                                        },
-                                        "statistics": stats
-                                    }}
-                                )
-                        except Exception as e:
-                            logger.error(f"Failed to update last crash info: {e}")
-                        
-                        child_process = None
-
-                        if local_failures > LOCAL_RETRY_LIMIT:
-                            logger.critical("[BOT STATUS] Local recovery limit breached. Relinquishing leadership lock.")
-                            terminate_child()
-                            release_leadership()
-                            is_leader = False
-                            last_logged_status["status"] = None
-                            time.sleep(CHECK_INTERVAL)
-                            continue
+                    if current_time < reacquire_cooldown_until:
+                        interruptible_sleep(CHECK_INTERVAL)
+                        continue
 
                     if not try_acquire_or_maintain_leadership():
-                        logger.warning("[LEADER STATUS] Split-brain caught during crash recovery phase. Reverting to standby.")
-                        is_leader = False
-                        last_logged_status["status"] = None
+                        interruptible_sleep(CHECK_INTERVAL)
                         continue
 
-                    logger.info(f"[BOT STATUS] Starting bot process with: {final_exec_args}")
-                    try:
-                        # Build the child's environment: inherit everything from
-                        # the current process and inject HA node identity so
-                        # session.py can enforce the single-session-per-leader rule
-                        # WITHOUT importing failover.py (which would re-run the
-                        # entire watchdog setup inside the child process).
-                        child_env = os.environ.copy()
-                        child_env["FAILOVER_NODE_ID"]      = NODE_ID
-                        child_env["FAILOVER_NODE_ALIAS"]   = NODE_ALIAS
-                        child_env["FAILOVER_NODE_IP"]      = NODE_IP
-                        child_env["FAILOVER_NODE_IP_IS_PRIVATE_LAN"] = "1" if IS_NODE_IP_PRIVATE_LAN else "0"
-                        child_env["FAILOVER_SERVICE_ID"]   = SERVICE_ID
-                        child_env["FAILOVER_DB_NAME"]      = DATABASE_NAME
-                        child_env["FAILOVER_COLLECTION"]   = COLLECTION_NAME
-                        child_env["FAILOVER_HB_TIMEOUT"]   = str(HEARTBEAT_TIMEOUT)
+                    remove_self_from_standby()
+                    is_leader = True
+                    local_failures = 0
+                    last_lease_check_time = time.time()
 
-                        if IS_WINDOWS:
-                            child_process = subprocess.Popen(
-                                final_exec_args,
-                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-                                env=child_env,
-                            )
-                        else:
-                            child_process = subprocess.Popen(
-                                final_exec_args,
-                                start_new_session=True,
-                                env=child_env,
+                # --- ACTIVE SUPERVISOR LAYER ---
+                if is_leader:
+                    if child_process is None or child_process.poll() is not None:
+                        if child_process and child_process.poll() is not None:
+                            exit_code = child_process.poll()
+                            local_failures += 1
+                            logger.warning(
+                                f"[BOT STATUS] Bot process crashed (Exit code: {exit_code}). "
+                                f"Failures: {local_failures}/{LOCAL_RETRY_LIMIT}"
                             )
 
-                        time.sleep(STARTUP_GRACE_PERIOD)
+                            try:
+                                crash_time = datetime.now(timezone.utc)
+                                stats = db_collection.find_one({"_id": SERVICE_ID}, {"statistics": 1})
+                                if stats:
+                                    stats = stats.get("statistics", {"leader_changes": 0, "bot_restarts": 0, "forced_takeovers": 0})
+                                    stats["bot_restarts"] = stats.get("bot_restarts", 0) + 1
+                                    db_collection.update_one(
+                                        {"_id": SERVICE_ID},
+                                        {"$set": {
+                                            "last_crash": {
+                                                "exit_code": exit_code,
+                                                "timestamp": crash_time,
+                                                "node_alias": NODE_ALIAS,
+                                            },
+                                            "statistics": stats,
+                                        }},
+                                    )
+                            except Exception as e:
+                                logger.error(f"Failed to update last crash info: {e}")
 
-                        if child_process.poll() is not None:
-                            logger.error("[BOT STATUS] Bot process died during startup grace window.")
+                            child_process = None
+
+                            if local_failures >= LOCAL_RETRY_LIMIT:
+                                logger.critical("[BOT STATUS] Local recovery limit breached. Relinquishing leadership lock.")
+                                terminate_child()
+                                release_leadership(reason="crash_limit_exceeded")
+                                is_leader = False
+                                last_standby_heartbeat_time = 0
+                                reacquire_cooldown_until = time.time() + max(CHECK_INTERVAL * 3, HEARTBEAT_INTERVAL)
+                                last_logged_status["status"] = None
+                                interruptible_sleep(CHECK_INTERVAL)
+                                continue
+
+                        if not try_acquire_or_maintain_leadership():
+                            logger.warning("[LEADER STATUS] Split-brain caught during crash recovery phase. Reverting to standby.")
+                            is_leader = False
+                            last_standby_heartbeat_time = 0
+                            last_logged_status["status"] = None
                             continue
 
+                        logger.info(f"[BOT STATUS] Starting bot process with: {final_exec_args}")
                         try:
-                            db_collection.update_one(
-                                {"_id": SERVICE_ID, "current_leader.node_id": NODE_ID},
-                                {"$set": {"current_leader.pid": child_process.pid}}
-                            )
-                        except Exception as e:
-                            logger.error(f"Failed to update PID in MongoDB: {e}")
+                            if IS_WINDOWS:
+                                child_process = subprocess.Popen(
+                                    final_exec_args, cwd=PROJECT_PATH,
+                                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                                )
+                            else:
+                                child_process = subprocess.Popen(
+                                    final_exec_args, cwd=PROJECT_PATH, start_new_session=True
+                                )
 
-                        if try_acquire_or_maintain_leadership():
-                            last_heartbeat_time = time.time()
-                            logger.info("[BOT STATUS] Bot passed initial checks. Heartbeat tracking active.")
+                            interruptible_sleep(STARTUP_GRACE_PERIOD, proc=child_process)
+                            if not is_running:
+                                continue
+                            if child_process.poll() is not None:
+                                logger.error("[BOT STATUS] Bot process died during startup grace window.")
+                                continue
+
+                            if try_acquire_or_maintain_leadership():
+                                now_ts = time.time()
+                                last_heartbeat_time = now_ts
+                                last_lease_check_time = now_ts
+                                logger.info("[BOT STATUS] Bot passed initial checks. Heartbeat tracking active.")
+                            else:
+                                logger.critical("[LEADER STATUS] Failed to retain lock during verification. Stopping bot.")
+                                terminate_child()
+                                is_leader = False
+                                last_standby_heartbeat_time = 0
+                                last_logged_status["status"] = None
+                                continue
+                        except Exception as e:
+                            logger.error(f"[BOT STATUS] System failure attempting to start bot: {e}")
+                            child_process = None
+                            interruptible_sleep(CHECK_INTERVAL)
+                            continue
+
+                    # --- STEADY-STATE RUNTIME OPERATION ---
+                    current_time = time.time()
+
+                    if current_time - last_heartbeat_time >= HEARTBEAT_INTERVAL:
+                        if child_process.poll() is None:
+                            if try_acquire_or_maintain_leadership():
+                                logger.debug(f"[HEARTBEAT] Heartbeat logged successfully (Count: {heartbeat_counter})")
+                                now_ts = time.time()
+                                last_heartbeat_time = now_ts
+                                last_lease_check_time = now_ts
+                                local_failures = 0
+                            else:
+                                logger.critical("[LEADER STATUS] LEASE LOST! Lock overridden during heartbeat update. Stopping bot.")
+                                terminate_child()
+                                if db_disconnect_tracker is None:
+                                    release_leadership(reason="administrative_override")
+                                is_leader = False
+                                last_standby_heartbeat_time = 0
+                                last_logged_status["status"] = None
+                                continue
                         else:
-                            logger.critical("[LEADER STATUS] Failed to retain lock during verification. Stopping bot.")
+                            logger.warning("[BOT STATUS] Bot process died inside scheduled pulse window.")
+                    elif current_time - last_lease_check_time >= CHECK_INTERVAL:
+                        last_lease_check_time = current_time
+                        if not try_acquire_or_maintain_leadership(force_check_only=True):
+                            logger.critical("[LEADER STATUS] STEPDOWN TRIGGERED! Node identity overtaken or manual override active. Stopping bot.")
                             terminate_child()
+                            if db_disconnect_tracker is None:
+                                release_leadership(reason="administrative_override")
                             is_leader = False
+                            last_standby_heartbeat_time = 0
                             last_logged_status["status"] = None
                             continue
-                    except Exception as e:
-                        logger.error(f"[BOT STATUS] System failure attempting to start bot: {e}")
-                        child_process = None
-                        time.sleep(CHECK_INTERVAL)
-                        continue
 
-                # --- STEADY-STATE RUNTIME OPERATION ---
-                current_time = time.time()
+                    interruptible_sleep(1, proc=child_process)
 
-                if not try_acquire_or_maintain_leadership(force_check_only=True):
-                    logger.critical("[LEADER STATUS] STEPDOWN TRIGGERED! Node identity overtaken or manual override active. Stopping bot.")
-                    terminate_child()
-                    release_leadership()
-                    is_leader = False
-                    last_logged_status["status"] = None
-                    continue
+            except PyMongoError as e:
+                logger.error(f"[DATABASE] Database infrastructure connectivity issue: {e}. Re-verifying pool...")
+                interruptible_sleep(2)
+            except Exception as e:
+                logger.error(f"[SYSTEM] Unhandled exception in runtime supervisor loop: {e}")
+                interruptible_sleep(2)
+    finally:
+        terminate_child()
+        if is_leader:
+            release_leadership(reason=_pending_shutdown_reason or "clean_shutdown")
+        else:
+            remove_self_from_standby()
+        _cleanup_done_event.set()
+        logger.info("[STATUS] Watchdog cleanup executed cleanly. Shutting down wrapper.")
 
-                if current_time - last_heartbeat_time >= HEARTBEAT_INTERVAL:
-                    if child_process.poll() is None:
-                        if try_acquire_or_maintain_leadership(update_telemetry=False):
-                            logger.debug(f"[HEARTBEAT] Heartbeat logged successfully (Count: {heartbeat_counter})")
-                            last_heartbeat_time = current_time
-                            local_failures = 0
-                        else:
-                            logger.critical("[LEADER STATUS] LEASE LOST! Lock overridden during heartbeat update. Stopping bot.")
-                            terminate_child()
-                            release_leadership()
-                            is_leader = False
-                            last_logged_status["status"] = None
-                    else:
-                        logger.warning("[BOT STATUS] Bot process died inside scheduled pulse window.")
-
-                time.sleep(1)
-
-        except PyMongoError as e:
-            logger.error(f"[DATABASE] Database infrastructure connectivity issue: {e}. Re-verifying pool...")
-            time.sleep(2)
-        except Exception as e:
-            logger.error(f"[SYSTEM] Unhandled exception in runtime supervisor loop: {e}")
-            time.sleep(2)
-
-    terminate_child()
-    if is_leader:
-        release_leadership()
-    else:
-        remove_self_from_standby()
-    logger.info("[STATUS] Watchdog cleanup executed cleanly. Shutting down wrapper.")
-
-keep_alive()
 
 if __name__ == "__main__":
     main()
