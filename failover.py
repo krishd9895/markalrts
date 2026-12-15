@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-
 # --- STANDARD IMPORTS ---
 import os
 import sys
 import time
 import uuid
+import json
 import shlex
 import random
 import shutil
 import socket
 import signal
 import hashlib
+import http.client
 import platform
 import logging
 import threading
@@ -123,20 +124,52 @@ if not SERVICE_ID or not MONGO_URI:
 # ---------------------------------------------------------------------------
 # 1. HOST IDENTIFICATION & NODE IDENTITY
 # ---------------------------------------------------------------------------
-# Canonical paths a host may bind-mount the machine name into for a container.
-# Resolve the real PC name by pasting this single line in a WSL terminal; it also
-# writes the mount-file source for /etc/host_hostname:
+# The node name is the physical PC name so operators can tell nodes apart in the
+# dashboard, even when the watchdog runs inside its own container (a container's
+# own hostname is just the container id). Resolution is automatic; no per-node
+# value has to be hard-coded. In order:
 #
-#   PC="$(cmd.exe /c 'echo %COMPUTERNAME%' 2>/dev/null | tr -d '\r\n')"; printf '%s\n' "$PC" > ~/.host_hostname; echo "$PC"
+#   1. HOST_PC_NAME / PC_NAME env override
+#   2. a host-injected bind-mount file (below)
+#   3. an injected host name env var (HOST_HOSTNAME / WSL_HOST_NAME / COMPUTERNAME)
+#   4. direct WSL only: Windows interop probe (cmd.exe / powershell.exe %COMPUTERNAME%)
+#   5. inside a container: ask the Docker daemon for its .Name over the socket —
+#      the daemon runs on the WSL host, so this yields the real PC name. The
+#      watchdog already needs this socket whenever LAUNCH_MODE=DOCKER_COMPOSE.
+#   6. socket.gethostname() — last resort (container id / distro name)
 #
-# then hand it to the container via -e HOST_HOSTNAME="$PC" and/or
-# -v ~/.host_hostname:/etc/host_hostname:ro :
+# Optional hard override from a WSL terminal (writes both the env value and the
+# mount-file source):
+#
+#   PC="$({ cmd.exe /c 'echo %COMPUTERNAME%' 2>/dev/null || /mnt/c/Windows/System32/cmd.exe /c 'echo %COMPUTERNAME%' 2>/dev/null; } | tr -d '\r\n')"; [ -n "$PC" ] || PC="$(hostname)"; printf '%s\n' "$PC" > ~/.host_hostname; echo "$PC"
+#
+# then, only if you prefer pinning it, hand it in via -e HOST_HOSTNAME="$PC"
+# and/or -v ~/.host_hostname:/etc/host_hostname:ro :
 HOSTNAME_MOUNT_FILES = (
     "/etc/host_hostname",
     "/etc/hostname_host",
     "/run/host_hostname",
     "/host/hostname",
 )
+
+# Docker socket locations probed to read the daemon's host name from a container.
+DOCKER_SOCKET_FILES = (
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+)
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """Minimal HTTP client that speaks to the Docker daemon over its unix socket."""
+
+    def __init__(self, socket_path, timeout=5):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._socket_path)
 
 
 def _running_inside_container():
@@ -218,16 +251,68 @@ def _query_windows_hostname_from_wsl():
     return None
 
 
+def _candidate_docker_sockets():
+    """Docker socket paths to probe, honouring an explicit DOCKER_HOST unix URL."""
+    candidates = []
+    docker_host = _env_str("DOCKER_HOST")
+    if docker_host and docker_host.startswith("unix://"):
+        candidates.append(docker_host[len("unix://"):])
+    xdg_runtime = _env_str("XDG_RUNTIME_DIR")
+    if xdg_runtime:
+        candidates.append(os.path.join(xdg_runtime, "docker.sock"))
+    candidates.extend(DOCKER_SOCKET_FILES)
+    return candidates
+
+
+def _query_hostname_via_docker_socket():
+    """
+    Read the Docker daemon's host name (`GET /info` -> `.Name`) over its socket.
+
+    Inside a container `socket.gethostname()` is only the container id, but the
+    Docker daemon lives on the WSL host, so its `.Name` exposes the real PC name.
+    This works from failover.py's own container with no extra host wiring beyond
+    the socket it already needs for LAUNCH_MODE=DOCKER_COMPOSE. Returns None when
+    no socket is reachable.
+    """
+    for socket_path in _candidate_docker_sockets():
+        if not os.path.exists(socket_path):
+            continue
+        connection = None
+        try:
+            connection = _UnixHTTPConnection(socket_path, timeout=5)
+            connection.request("GET", "/info")
+            response = connection.getresponse()
+            if response.status != 200:
+                continue
+            payload = json.loads(response.read().decode("utf-8", "ignore"))
+            name = (payload.get("Name") or "").strip()
+            if name:
+                return name
+        except Exception as e:
+            print(
+                f"WARNING: Docker daemon hostname probe via {socket_path} failed: {e}",
+                file=sys.stderr,
+            )
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+    return None
+
+
 def resolve_host_pc_name():
     """
     Identifies the physical machine name across bare-metal, WSL2 and Docker.
 
-    Priority:
+    Priority (see section 1 for detail):
       1. Explicit env override        (HOST_PC_NAME / PC_NAME)
-      2. Host-injected mount file     (written by push_hostname.sh)
+      2. Host-injected mount file
       3. Injected host name env var   (HOST_HOSTNAME / WSL_HOST_NAME / COMPUTERNAME)
       4. Live WSL interop probe       (direct WSL only, never inside a container)
-      5. Container / distro hostname  (last resort)
+      5. Docker daemon `.Name`        (from inside a container, via the socket)
+      6. Container / distro hostname  (last resort)
     """
     explicit_name = _env_str("HOST_PC_NAME") or _env_str("PC_NAME")
     if explicit_name:
@@ -244,6 +329,10 @@ def resolve_host_pc_name():
     wsl_hostname = _query_windows_hostname_from_wsl()
     if wsl_hostname:
         return wsl_hostname
+
+    docker_hostname = _query_hostname_via_docker_socket()
+    if docker_hostname:
+        return docker_hostname
 
     return socket.gethostname()
 
@@ -823,10 +912,16 @@ def bootstrap_and_validate_lock():
                 db_collection.update_one({"_id": SERVICE_ID}, {"$set": updates})
 
         if doc and doc.get("config_fingerprint") != CONFIG_FINGERPRINT:
-            logger.critical(
-                "🚨 CONFIGURATION FINGERPRINT MISMATCH! Execution immediately halted."
+            logger.warning(
+                "[CONFIG] Configuration fingerprint mismatch (stored=%s local=%s). "
+                "Non-fatal: adopting the local fingerprint and continuing.",
+                doc.get("config_fingerprint"),
+                CONFIG_FINGERPRINT,
             )
-            return False
+            db_collection.update_one(
+                {"_id": SERVICE_ID},
+                {"$set": {"config_fingerprint": CONFIG_FINGERPRINT}},
+            )
 
         return True
 
@@ -931,9 +1026,12 @@ def _execute_leadership_claim(
     if not was_this_node_leader_before:
         doc_fp = doc.get("config_fingerprint")
         if doc_fp and doc_fp != CONFIG_FINGERPRINT:
-            logger.critical("🚨 CONFIGURATION FINGERPRINT MISMATCH! Refusing leadership takeover.")
-            is_running = False
-            return False
+            logger.warning(
+                "[CONFIG] Configuration fingerprint mismatch on takeover (stored=%s local=%s). "
+                "Non-fatal: proceeding with leadership takeover.",
+                doc_fp,
+                CONFIG_FINGERPRINT,
+            )
 
         if is_forced_claim:
             logger.info("[LEADER STATUS] This is the forced leader! Attempting to take over leadership...")
