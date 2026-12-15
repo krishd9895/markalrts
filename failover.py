@@ -75,7 +75,7 @@ def _parse_ping_targets(raw):
 
 
 # --- REQUIRED ---
-SERVICE_ID = _env_str("SERVICE_ID","Markalrts_Bot")
+SERVICE_ID = _env_str("SERVICE_ID", "Markalrts_Bot")
 MONGO_URI = _env_str("MONGO_URI")
 
 # --- STORAGE ---
@@ -123,28 +123,127 @@ if not SERVICE_ID or not MONGO_URI:
 # ---------------------------------------------------------------------------
 # 1. HOST IDENTIFICATION & NODE IDENTITY
 # ---------------------------------------------------------------------------
+# Canonical paths a host may bind-mount the machine name into for a container.
+# Resolve the real PC name by pasting this single line in a WSL terminal; it also
+# writes the mount-file source for /etc/host_hostname:
+#
+#   PC="$(cmd.exe /c 'echo %COMPUTERNAME%' 2>/dev/null | tr -d '\r\n')"; printf '%s\n' "$PC" > ~/.host_hostname; echo "$PC"
+#
+# then hand it to the container via -e HOST_HOSTNAME="$PC" and/or
+# -v ~/.host_hostname:/etc/host_hostname:ro :
+HOSTNAME_MOUNT_FILES = (
+    "/etc/host_hostname",
+    "/etc/hostname_host",
+    "/run/host_hostname",
+    "/host/hostname",
+)
+
+
+def _running_inside_container():
+    """
+    True when this process is a Docker/OCI container guest.
+
+    Inside a container WSL interop (cmd.exe / powershell.exe) is unreachable, so
+    the host name must arrive via an injected env var or a mount file instead.
+    """
+    if os.path.exists("/.dockerenv"):
+        return True
+    if os.path.exists("/run/.containerenv") or _env_str("container"):
+        return True
+    try:
+        with open("/proc/1/cgroup", "r", encoding="utf-8", errors="ignore") as f:
+            cgroup = f.read()
+        return any(tok in cgroup for tok in ("docker", "containerd", "kubepods", "podman"))
+    except Exception:
+        return False
+
+
+def _running_under_wsl():
+    """Detect a WSL2 guest (Windows host) running the process directly."""
+    if IS_WINDOWS:
+        return False
+    if _env_str("WSL_DISTRO_NAME") or _env_str("WSL_INTEROP"):
+        return True
+    try:
+        with open("/proc/version", "r", encoding="utf-8", errors="ignore") as f:
+            kernel = f.read().lower()
+        return "microsoft" in kernel or "wsl" in kernel
+    except Exception:
+        return False
+
+
+def _read_first_hostname_file(paths):
+    """Return the first non-empty trimmed line from the given host paths."""
+    for host_file in paths:
+        if os.path.exists(host_file):
+            try:
+                with open(host_file, "r", encoding="utf-8") as f:
+                    content = f.read().strip()
+                if content:
+                    return content
+            except Exception:
+                pass
+    return None
+
+
+def _query_windows_hostname_from_wsl():
+    """
+    Ask the Windows host for its computer name via WSL interop.
+
+    WSL's own `socket.gethostname()` returns the *distro* name, not the PC name,
+    so we shell out to the Windows `cmd`/`powershell` binaries. This only works
+    when failover.py runs directly in WSL — inside a container it returns None.
+    """
+    if _running_inside_container() or not _running_under_wsl():
+        return None
+
+    probes = []
+    cmd_exe = shutil.which("cmd.exe")
+    if cmd_exe:
+        probes.append([cmd_exe, "/c", "echo", "%COMPUTERNAME%"])
+    powershell_exe = shutil.which("powershell.exe")
+    if powershell_exe:
+        probes.append([powershell_exe, "-NoProfile", "-NonInteractive", "-Command", "$env:COMPUTERNAME"])
+    if os.path.exists("/mnt/c/Windows/System32/cmd.exe"):
+        probes.append(["/mnt/c/Windows/System32/cmd.exe", "/c", "echo", "%COMPUTERNAME%"])
+
+    for argv in probes:
+        try:
+            result = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+            name = (result.stdout or "").strip().strip("\r\n").strip()
+            if name and name.upper() != "%COMPUTERNAME%":
+                return name
+        except Exception as e:
+            print(f"WARNING: Windows hostname probe via {argv[0]} failed: {e}", file=sys.stderr)
+    return None
+
+
 def resolve_host_pc_name():
     """
-    Identifies the physical machine name across Docker, WSL2 and bare-metal.
-    Checks custom env vars first, then host mount files, then fallbacks.
+    Identifies the physical machine name across bare-metal, WSL2 and Docker.
+
+    Priority:
+      1. Explicit env override        (HOST_PC_NAME / PC_NAME)
+      2. Host-injected mount file     (written by push_hostname.sh)
+      3. Injected host name env var   (HOST_HOSTNAME / WSL_HOST_NAME / COMPUTERNAME)
+      4. Live WSL interop probe       (direct WSL only, never inside a container)
+      5. Container / distro hostname  (last resort)
     """
     explicit_name = _env_str("HOST_PC_NAME") or _env_str("PC_NAME")
     if explicit_name:
         return explicit_name
 
-    for host_file in ["/etc/host_hostname", "/etc/hostname_host"]:
-        if os.path.exists(host_file):
-            try:
-                with open(host_file, "r", encoding="utf-8") as f:
-                    content = f.read().strip()
-                    if content:
-                        return content
-            except Exception:
-                pass
+    mounted = _read_first_hostname_file(HOSTNAME_MOUNT_FILES)
+    if mounted:
+        return mounted
 
-    wsl_host = _env_str("WSL_HOST_NAME") or _env_str("COMPUTERNAME")
-    if wsl_host:
-        return wsl_host
+    injected = _env_str("HOST_HOSTNAME") or _env_str("WSL_HOST_NAME") or _env_str("COMPUTERNAME")
+    if injected:
+        return injected
+
+    wsl_hostname = _query_windows_hostname_from_wsl()
+    if wsl_hostname:
+        return wsl_hostname
 
     return socket.gethostname()
 
